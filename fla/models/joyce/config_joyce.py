@@ -8,8 +8,8 @@ class JoyceAEConfig(PretrainedConfig):
     def __init__(
         self,
         # --- standard knobs (accepted for symmetry; not strictly required) ---
-        bos_token_id: int = 0,
-        eos_token_id: int = 0,
+        bos_token_id: int = 1,
+        eos_token_id: int = 2,
         tie_word_embeddings: bool = False,
         use_cache: bool = False,
         torch_dtype: Optional[str] = None,

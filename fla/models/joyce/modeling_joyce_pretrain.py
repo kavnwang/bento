@@ -1,11 +1,14 @@
 # 3rdparty/bento/fla/models/joyce/modeling_joyce_pretrain.py
 from __future__ import annotations
+from collections import OrderedDict
+from types import SimpleNamespace
 from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.utils import ModelOutput
+from torch.nn.modules.module import _IncompatibleKeys
 
 from .config_joyce import JoyceAEConfig
 from ...layers.joyce import (
@@ -75,7 +78,12 @@ class JoyceAutoencoderForPreTraining(nn.Module):
             p.requires_grad_(False)
 
         self.cfg = cfg
-        self.ae = CompressionAutoEncoder(cfg)
+        ae = CompressionAutoEncoder(cfg)
+        # Register compressor and upsampler directly for cleaner checkpointing.
+        self.compressor = ae.compress
+        self.upsampler = ae.upsample
+        # Preserve backwards compatibility for code expecting `model.ae`.
+        self.ae = SimpleNamespace(compress=self.compressor, upsample=self.upsampler)
         self.register_buffer(
             "attn_mask_cache",
             torch.zeros(1, cfg.seq_len, cfg.seq_len), persistent=False
@@ -109,7 +117,8 @@ class JoyceAutoencoderForPreTraining(nn.Module):
             )
         hL = self._take_layer_L(base_out)  # (B, T, D)
 
-        z, recon = self.ae(hL, attn_mask=None)
+        z = self.compressor(hL, attn_mask=None)
+        recon = self.upsampler(z, x_ctx=hL, attn_mask=None)
 
         # L2 reconstruction loss (sum over T and D, mean over batch)
         diff = recon - hL
@@ -121,3 +130,74 @@ class JoyceAutoencoderForPreTraining(nn.Module):
             target=hL.detach(),
             compressed=z.detach(),
         )
+
+    # ------------------------------------------------------------------
+    # Custom checkpointing helpers
+    # ------------------------------------------------------------------
+    def state_dict(self, destination=None, prefix="", keep_vars=False):
+        """
+        Expose only compressor / upsampler weights (base model is frozen).
+        """
+        if destination is None:
+            destination = OrderedDict()
+        # Preserve destination type if caller provided one.
+        dest = destination
+
+        comp_sd = self.compressor.state_dict(
+            destination=None, prefix="", keep_vars=keep_vars
+        )
+        for k, v in comp_sd.items():
+            dest[prefix + f"compressor.{k}"] = v
+
+        ups_sd = self.upsampler.state_dict(
+            destination=None, prefix="", keep_vars=keep_vars
+        )
+        for k, v in ups_sd.items():
+            dest[prefix + f"upsampler.{k}"] = v
+
+        return dest
+
+    def load_state_dict(self, state_dict, strict: bool = True):
+        """
+        Accept checkpoints saved either in the new split format
+        (compressor.* / upsampler.*) or the legacy ae.compress / ae.upsample
+        naming. Frozen base model weights are ignored if present.
+        """
+        comp_state: Dict[str, torch.Tensor] = OrderedDict()
+        up_state: Dict[str, torch.Tensor] = OrderedDict()
+        unexpected: list[str] = []
+
+        for key, value in state_dict.items():
+            if key.startswith("compressor."):
+                comp_state[key[len("compressor."):]] = value
+            elif key.startswith("ae.compress."):
+                comp_state[key[len("ae.compress."):]] = value
+            elif key.startswith("upsampler."):
+                up_state[key[len("upsampler."):]] = value
+            elif key.startswith("ae.upsample."):
+                up_state[key[len("ae.upsample."):]] = value
+            elif key.startswith("base_model."):
+                # Base model stays frozen; silently drop.
+                continue
+            else:
+                unexpected.append(key)
+
+        comp_result = self.compressor.load_state_dict(comp_state, strict=strict)
+        up_result = self.upsampler.load_state_dict(up_state, strict=strict)
+
+        missing = [f"compressor.{k}" for k in comp_result.missing_keys]
+        missing += [f"upsampler.{k}" for k in up_result.missing_keys]
+
+        unexpected_keys = (
+            [f"compressor.{k}" for k in comp_result.unexpected_keys]
+            + [f"upsampler.{k}" for k in up_result.unexpected_keys]
+            + unexpected
+        )
+
+        if strict and (missing or unexpected_keys):
+            raise RuntimeError(
+                f"Error loading Joyce AE state_dict. "
+                f"Missing keys: {missing}; Unexpected keys: {unexpected_keys}"
+            )
+
+        return _IncompatibleKeys(missing, unexpected_keys)
