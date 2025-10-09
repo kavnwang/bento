@@ -21,7 +21,9 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _rms_norm(x, self.eps) * self.weight
+        # Ensure weight is on the same device as input tensor
+        weight = self.weight.to(x.device, dtype=x.dtype)
+        return _rms_norm(x, self.eps) * weight
 
 
 class SwiGLULinear(nn.Module):
@@ -131,7 +133,9 @@ class TokenMixUp(nn.Module):
 
     def forward(self, x_latent: torch.Tensor) -> torch.Tensor:
         # x_latent: (B, C, H) → (B, T, H)
-        return torch.einsum('b c h, t c -> b t h', x_latent, self.weight)
+        # Ensure weight is on the same device as input tensor
+        weight = self.weight.to(x_latent.device, dtype=x_latent.dtype)
+        return torch.einsum('b c h, t c -> b t h', x_latent, weight)
 
 
 @dataclass
@@ -212,6 +216,8 @@ class JoyceUpsamplingBlock(nn.Module):
         self.cfg = cfg
         self.t_out, self.t_in = t_out, t_in
         self.use_refine_attn = use_refine_attn
+        # Exposed feature tap: shrunken latent sequence before any expansion
+        self._last_shrunken: Optional[torch.Tensor] = None  # (B, C, H)
 
         self.down_proj = nn.Linear(cfg.dim, cfg.latent_dim, bias=False)
         self.up_proj = nn.Linear(cfg.latent_dim, cfg.dim, bias=False)
@@ -239,6 +245,8 @@ class JoyceUpsamplingBlock(nn.Module):
 
         # 1) Sequence-axis upmix in latent space to reconstruct T tokens
         z_lat = self.down_proj(z)             # (B, C, H)
+        # Keep a copy of the shrunken sequence for external consumers (e.g., controllers)
+        self._last_shrunken = z_lat
         y_lat = self.mix_up(z_lat)            # (B, T, H)
         y = self.up_proj(y_lat)               # (B, T, D)
 
@@ -250,3 +258,10 @@ class JoyceUpsamplingBlock(nn.Module):
             y = y + blk["attn"](blk["q_norm"](y), blk["kv_norm"](z), attn_mask)
             y = y + blk["mlp"](blk["mlp_norm"](y))
         return y
+
+    def get_last_shrunken(self) -> Optional[torch.Tensor]:
+        """
+        Returns the most recent shrunken latent sequence before upmixing.
+        Shape: (B, C, H) where C is the compressed length (T') and H is latent_dim (D_s).
+        """
+        return self._last_shrunken
