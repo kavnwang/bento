@@ -69,6 +69,9 @@ class CrossAttention(nn.Module):
         B, Tx, D = x.shape
         Tc = ctx.shape[1]
 
+        # Ensure input tensors have the same dtype
+        x = x.to(ctx.dtype)
+        
         q = self.q(x).view(B, Tx, self.num_heads, self.head_dim).transpose(1, 2)  # (B, H, Tx, Hd)
         k = self.k(ctx).view(B, Tc, self.num_heads, self.head_dim).transpose(1, 2)  # (B, H, Tc, Hd)
         v = self.v(ctx).view(B, Tc, self.num_heads, self.head_dim).transpose(1, 2)  # (B, H, Tc, Hd)
@@ -111,7 +114,9 @@ class TokenMixDown(nn.Module):
 
     def forward(self, x_latent: torch.Tensor) -> torch.Tensor:
         # x_latent: (B, T, H) → (B, C, H) via einsum over sequence
-        return torch.einsum('b t h, c t -> b c h', x_latent, self.weight)
+        # Ensure weight is on the same device as input tensor
+        weight = self.weight.to(x_latent.device, dtype=x_latent.dtype)
+        return torch.einsum('b t h, c t -> b c h', x_latent, weight)
 
 
 class TokenMixUp(nn.Module):
