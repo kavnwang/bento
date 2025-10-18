@@ -240,8 +240,6 @@ class TransformerModel(TransformerPreTrainedModel):
                 all_attns += (layer_outputs[1],)
 
         hidden_states = self.norm(hidden_states)
-        hidden_states = self.compress(hidden_states)
-        hidden_states = self.upsample(hidden_states)
 
         # add hidden states from the last decoder layer
         if output_hidden_states:
