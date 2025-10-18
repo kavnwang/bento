@@ -19,12 +19,6 @@ from fla.models.hgrn2 import HGRN2Config, HGRN2ForCausalLM, HGRN2Model
 from fla.models.lightnet import LightNetConfig, LightNetForCausalLM, LightNetModel
 from fla.models.linear_attn import LinearAttentionConfig, LinearAttentionForCausalLM, LinearAttentionModel
 from fla.models.log_linear_mamba2 import LogLinearMamba2Config, LogLinearMamba2ForCausalLM, LogLinearMamba2Model
-from fla.models.joyce import (
-    JoyceAEConfig,
-    JoyceAutoencoderForPreTraining,
-    JoycePretrainConfig,
-    JoyceAEPretrainModel,
-)
 from fla.models.mamba import MambaConfig, MambaForCausalLM, MambaModel
 from fla.models.mamba2 import Mamba2Config, Mamba2ForCausalLM, Mamba2Model
 from fla.models.mesa_net import MesaNetConfig, MesaNetForCausalLM, MesaNetModel
@@ -55,8 +49,6 @@ __all__ = [
     'LightNetConfig', 'LightNetForCausalLM', 'LightNetModel',
     'LinearAttentionConfig', 'LinearAttentionForCausalLM', 'LinearAttentionModel',
     'LogLinearMamba2Config', 'LogLinearMamba2ForCausalLM', 'LogLinearMamba2Model',
-    'JoyceAEConfig', 'JoyceAutoencoderForPreTraining',
-    'JoycePretrainConfig', 'JoyceAEPretrainModel',
     'MambaConfig', 'MambaForCausalLM', 'MambaModel',
     'Mamba2Config', 'Mamba2ForCausalLM', 'Mamba2Model',
     'MesaNetConfig', 'MesaNetForCausalLM', 'MesaNetModel',
