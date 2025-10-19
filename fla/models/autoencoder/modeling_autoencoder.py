@@ -64,18 +64,6 @@ class TransformerBlock(GradientCheckpointingLayer):
             hidden_act=config.hidden_act,
             fuse_swiglu=config.fuse_swiglu
         )
-        self.compress = Compress(
-            hidden_size=config.hidden_size,
-            num_heads=config.num_heads,
-            seq_len=config.seq_len,
-            compression_ratio=config.compression_ratio,
-            compression_depth=config.compression_depth
-        )
-        self.upsample = Upsample(
-            hidden_size=config.hidden_size,
-            compression_ratio=config.compression_ratio,
-            compression_depth=config.compression_depth
-        )
 
     def forward(
         self,
@@ -180,6 +168,20 @@ class AutoencoderModel(AutoencoderPreTrainedModel):
         self.embeddings = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
         self.layers = nn.ModuleList([TransformerBlock(config, layer_idx) for layer_idx in range(config.num_hidden_layers)])
         self.norm = (RMSNorm if config.fuse_norm else nn.RMSNorm)(config.hidden_size, eps=config.norm_eps)
+        self.compress = Compress(
+            hidden_size=config.hidden_size,
+            num_heads=config.num_heads,
+            seq_len=config.seq_len,
+            compression_ratio=config.compression_ratio,
+            compression_depth=config.compression_depth
+        )
+        self.upsample = Upsample(
+            hidden_size=config.hidden_size,
+            num_heads=config.num_heads,
+            seq_len=int(config.seq_len * config.compression_ratio),
+            upsample_ratio=1.0 / config.compression_ratio,
+            upsample_depth=config.upsample_depth
+        )
 
         self.gradient_checkpointing = False
 
@@ -202,7 +204,7 @@ class AutoencoderModel(AutoencoderPreTrainedModel):
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
         **kwargs: Unpack[Any]
-    ) -> Union[Tuple, CausalLMOutputWithPast]:
+    ) -> Tuple[torch.FloatTensor, Union[Tuple, CausalLMOutputWithPast]]:
         if output_attentions:
             warnings.warn(
                 "`TransformerModel` does not support output attention weights now, so `output_attentions` is set to `False`."
@@ -227,49 +229,95 @@ class AutoencoderModel(AutoencoderPreTrainedModel):
 
         # embed positions
         hidden_states = inputs_embeds
+        masked_tokens: int = self.config.masked_tokens
+        compression_tokens: int = self.config.compression_tokens
+        compression_layer_idx: int = self.config.compression_layer_idx
 
         all_hidden_states = () if output_hidden_states else None
         all_attns = () if output_attentions else None
         next_cache = None
 
-        for layer in self.layers:
+
+        for idx, layer in enumerate(self.layers):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
-            layer_outputs = layer(
-                hidden_states,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-                output_attentions=output_attentions,
-                use_cache=use_cache,
-                **kwargs
-            )
+            if (compression_layer_idx is not None) and (idx <= compression_layer_idx) and (masked_tokens > 0):
+                bsz, seq_len, _ = hidden_states.size()
+                m = min(masked_tokens, seq_len)
+                prefix = hidden_states[:, :m, :]
+                tail = hidden_states[:, m:, :]
+                mask_prefix = (attention_mask[:, :m] if attention_mask is not None else None)
+                mask_tail = (attention_mask[:, m:] if attention_mask is not None else None)
+                out_prefix = layer(
+                    prefix,
+                    attention_mask=mask_prefix,
+                    past_key_values=None,
+                    output_attentions=False,
+                    use_cache=False,
+                    seqlen_offsets=0,
+                    **kwargs,
+                )[0]
+                if tail.size(1) > 0:
+                    out_tail = layer(
+                        tail,
+                        attention_mask=mask_tail,
+                        past_key_values=None,
+                        output_attentions=False,
+                        use_cache=False,
+                        seqlen_offsets=m,
+                        **kwargs,
+                    )[0]
+                else:
+                    out_tail = tail
+                hidden_states = torch.cat([out_prefix, out_tail], dim=1)
+            else:
+                layer_outputs = layer(
+                    hidden_states,
+                    attention_mask=attention_mask,
+                    past_key_values=past_key_values,
+                    output_attentions=output_attentions,
+                    use_cache=use_cache,
+                    **kwargs
+                )
 
-            hidden_states = layer_outputs[0]
+                hidden_states = layer_outputs[0]
 
-            if use_cache:
-                next_cache = layer_outputs[2 if output_attentions else 1]
+                if use_cache:
+                    next_cache = layer_outputs[2 if output_attentions else 1]
 
-            if output_attentions:
-                all_attns += (layer_outputs[1],)
+                if output_attentions:
+                    all_attns += (layer_outputs[1],)
+            if compression_layer_idx is not None and idx == compression_layer_idx and masked_tokens > 0:
+                bsz, seq_len, dim = hidden_states.size()
+                m = min(masked_tokens, seq_len)
+                c = min(compression_tokens, m)
+                prefix = hidden_states[:, :m, :]
+                tail = hidden_states[:, m:, :]
+                compressed_prefix = self.compress(prefix)
+                hidden_states = torch.cat([compressed_prefix, tail], dim=1)
 
         hidden_states = self.norm(hidden_states)
-        hidden_states = self.compress(hidden_states)
-        hidden_states = self.upsample(hidden_states)
+        if compression_layer_idx is None:
+            inputs = hidden_states
+            hidden_states = self.compress(hidden_states)
+            hidden_states = self.upsample(hidden_states)
+            hidden_states = self.norm(hidden_states)
+        else:
+            inputs = None
 
-        # add hidden states from the last decoder layer
         if output_hidden_states:
             all_hidden_states += (hidden_states,)
 
         if not return_dict:
             return tuple(v for v in [hidden_states, next_cache, all_hidden_states, all_attns] if v is not None)
 
-        return BaseModelOutputWithPast(
+        return (inputs, BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=next_cache,
             hidden_states=all_hidden_states,
             attentions=all_attns
-        )
+        ))
 
 
 class AutoencoderForCausalLM(AutoencoderPreTrainedModel, FLAGenerationMixin):
@@ -325,6 +373,10 @@ class AutoencoderForCausalLM(AutoencoderPreTrainedModel, FLAGenerationMixin):
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
+        masked_tokens_for_loss = self.config.masked_tokens
+        compression_tokens_for_loss = self.config.compression_tokens
+        loss_keep_tokens = self.config.loss_keep_tokens
+
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -337,10 +389,20 @@ class AutoencoderForCausalLM(AutoencoderPreTrainedModel, FLAGenerationMixin):
             **kwargs
         )
 
-        hidden_states = outputs[0]
+        model_outputs = outputs
+        ae_inputs = None
+        if isinstance(outputs, tuple) and len(outputs) == 2:
+            ae_inputs, model_outputs = outputs
+
+        hidden_states = (
+            model_outputs.last_hidden_state
+            if return_dict and hasattr(model_outputs, "last_hidden_state")
+            else outputs[0]
+        )
 
         logits = None if self.config.fuse_linear_cross_entropy else self.lm_head(hidden_states[:, -logits_to_keep:])
 
+        # Next-token prediction loss with masked prefix excluded
         loss = None
         if labels is not None:
             if getattr(self, 'criterion', None) is None:
@@ -352,14 +414,38 @@ class AutoencoderForCausalLM(AutoencoderPreTrainedModel, FLAGenerationMixin):
                     criterion = nn.CrossEntropyLoss()
             else:
                 criterion = self.criterion
-            # Enable model parallelism
             labels = labels.to(hidden_states.device)
+            # Shift left by 1 for next-token prediction
             labels = torch.cat((labels[..., 1:], torch.full_like(labels[:, :1], criterion.ignore_index)), 1)
-            if self.config.fuse_linear_cross_entropy:
-                loss = criterion(hidden_states, labels, self.lm_head.weight, self.lm_head.bias)
+            # Determine which part to supervise and align labels/predictions
+            seq_len_out = hidden_states.size(1)
+            if loss_keep_tokens > 0:
+                keep_len = min(loss_keep_tokens, seq_len_out, labels.size(1))
+                hs_for_loss = hidden_states[:, -keep_len:, :]
+                labels_for_loss = labels[:, -keep_len:]
+            elif masked_tokens_for_loss > 0:
+                # Align tail: predictions at indices [c:] correspond to labels at [m:]
+                m = masked_tokens_for_loss
+                c = min(compression_tokens_for_loss, m)
+                hs_tail = hidden_states[:, c:, :]
+                labels_tail = labels[:, m:]
+                tail_len = min(hs_tail.size(1), labels_tail.size(1))
+                hs_for_loss = hs_tail[:, :tail_len, :]
+                labels_for_loss = labels_tail[:, :tail_len]
             else:
-                loss = criterion(logits.view(labels.numel(), -1), labels.view(-1))
-                loss = l2_warp(loss, logits) if self.config.use_l2warp else loss
+                # Default: full sequence up to available outputs
+                keep_len = min(seq_len_out, labels.size(1))
+                hs_for_loss = hidden_states[:, :keep_len, :]
+                labels_for_loss = labels[:, :keep_len]
+            if self.config.fuse_linear_cross_entropy:
+                loss = criterion(hs_for_loss, labels_for_loss, self.lm_head.weight, self.lm_head.bias)
+            else:
+                logits_for_loss = self.lm_head(hs_for_loss)
+                loss = criterion(
+                    logits_for_loss.contiguous().view(-1, logits_for_loss.size(-1)),
+                    labels_for_loss.contiguous().view(-1)
+                )
+                loss = l2_warp(loss, logits_for_loss) if self.config.use_l2warp else loss
 
         if not return_dict:
             output = (logits,) + outputs[1:]
@@ -368,7 +454,7 @@ class AutoencoderForCausalLM(AutoencoderPreTrainedModel, FLAGenerationMixin):
         return CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
+            past_key_values=model_outputs.past_key_values,
+            hidden_states=model_outputs.hidden_states,
+            attentions=model_outputs.attentions,
         )

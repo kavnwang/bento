@@ -105,6 +105,8 @@ class Attention(nn.Module):
         # equivalent to cu_seqlens in `flash_attn`
         cu_seqlens = kwargs.get('cu_seqlens', None)
 
+        # Allow caller to override absolute RoPE seqlen offset (used for segmented processing)
+        seqlen_offset_override = kwargs.get('seqlen_offsets', None)
         seqlen_offset, max_seqlen = 0, q_len
         if past_key_values is not None:
             seqlen_offset = past_key_values.get_seq_length(self.layer_idx)
@@ -114,6 +116,15 @@ class Attention(nn.Module):
                 # to deliminate the offsets of padding tokens
                 seqlen_offset = seqlen_offset + prepare_lens_from_mask(attention_mask) - attention_mask.shape[-1]
                 max_seqlen = q.shape[1] + max(seqlen_offset)
+
+        # Apply explicit override if provided
+        if seqlen_offset_override is not None:
+            seqlen_offset = seqlen_offset_override
+            # adjust max seqlen conservatively
+            if isinstance(seqlen_offset, torch.Tensor):
+                max_seqlen = max(max_seqlen, q.shape[1] + int(seqlen_offset.max().item()))
+            else:
+                max_seqlen = max(max_seqlen, q.shape[1] + int(seqlen_offset))
 
         if self.max_position_embeddings is not None:
             max_seqlen = max(max_seqlen, self.max_position_embeddings)

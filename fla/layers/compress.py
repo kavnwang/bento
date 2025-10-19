@@ -38,7 +38,7 @@ class Compress(nn.Module):
         num_heads: int = 32,
         compression_ratio: float = 0.5,
         compression_depth: int = 2,
-        seq_len: int = 256,
+        seq_len: int = 8192,
         num_kv_heads: Optional[int] = None,
         qkv_bias: bool = False,
         qk_norm: bool = False,
@@ -51,13 +51,15 @@ class Compress(nn.Module):
 
         self.hidden_size = hidden_size
         self.num_heads = num_heads
+        head_dim = hidden_size // num_heads
+        self.head_dim = head_dim
+
         if num_kv_heads is None:
             self.num_kv_heads = self.num_heads
         else:
             self.num_kv_heads = num_kv_heads
         self.num_kv_groups = num_heads // self.num_kv_heads
-        self.head_dim = self.hidden_size // self.num_heads
-        self.kv_dim = self.num_kv_heads * self.head_dim
+        self.kv_dim = self.num_kv_heads * head_dim
         self.qkv_bias = qkv_bias
         self.qk_norm = qk_norm
         self.compression_ratio = compression_ratio
@@ -71,18 +73,19 @@ class Compress(nn.Module):
         if flash_attn_func is None:
             raise ImportError("Please install Flash Attention via `pip install flash-attn --no-build-isolation` first")
 
-        self.q_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=self.qkv_bias)
-        self.k_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=self.qkv_bias)
-        self.v_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=self.qkv_bias)
-        self.o_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
+        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=qkv_bias)
+        self.k_proj = nn.Linear(hidden_size, self.kv_dim, bias=qkv_bias)
+        self.v_proj = nn.Linear(hidden_size, self.kv_dim, bias=qkv_bias)
+        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
 
         if qk_norm:
-            self.q_norm = RMSNorm(self.head_dim)
-            self.k_norm = RMSNorm(self.head_dim)
-        self.attn_norm = RMSNorm(self.hidden_size)
-        self.mlp_norm = RMSNorm(self.hidden_size)
-        self.rotary = RotaryEmbedding(dim=self.head_dim, base=self.rope_theta)
-        self.compression = nn.Linear(self.seq_len,self.seq_len * self.compression_ratio)
+            self.q_norm = RMSNorm(head_dim)
+            self.k_norm = RMSNorm(head_dim)
+        self.attn_norm = RMSNorm(hidden_size)
+        self.mlp_norm = RMSNorm(hidden_size)
+        self.rotary = RotaryEmbedding(dim=head_dim, base=rope_theta)
+        self.compression = nn.Linear(seq_len, int(seq_len * compression_ratio))
+        self.mlp = GatedMLP(hidden_size)
     
     def init_compressed_tokens(
         self,
@@ -105,25 +108,29 @@ class Compress(nn.Module):
         compressed_tokens = self.init_compressed_tokens(hidden_states)
         
         for _ in range(self.compression_depth):
-            residual = torch.cat(hidden_states,compressed_tokens,dim=-2)
+            residual = torch.cat([hidden_states, compressed_tokens], dim=-2)
             compressed_tokens = self.attn_norm(compressed_tokens)
-            q = rearrange(self.q_proj(compressed_tokens),"... (h d) -> ... h d", d=self.head_dim) #b c h -> b s n_heads key_dim
-            k = rearrange(self.k_proj(residual), "... (h d) -> ... h d", d=self.head_dim) #b (s + c) h -> b t n_heads key_dim t = s + seq_len
-            v = rearrange(self.v_proj(residual), "... (h d) -> ... h d,", d=self.head_dim) # b t n_heads key_dim
-            q = self.qk_norm(q)
-            k = self.qk_norm(k)
+            q = rearrange(self.q_proj(compressed_tokens), "... (h d) -> ... h d", d=self.head_dim)
+            k = rearrange(self.k_proj(residual), "... (h d) -> ... h d", d=self.head_dim)
+            v = rearrange(self.v_proj(residual), "... (h d) -> ... h d", d=self.head_dim)
+            if self.num_kv_groups != 1:
+                k = k.repeat_interleave(self.num_kv_groups, dim=-2)
+                v = v.repeat_interleave(self.num_kv_groups, dim=-2)
+            if self.qk_norm:
+                q = self.q_norm(q)
+                k = self.k_norm(k)
             # insert RoPE here
-            qk_similarities = torch.einsum("bsnk,btnk->bsnt", q, k) #b s n_heads t
-            qk_similarities = qk_similarities * 1.0 / torch.sqrt(self.head_dim)
-            attn_scores = torch.softmax(qk_similarities, dim=-1) #b s n_heads t 
-            o = torch.einsum("bsht,bthk->bshk",attn_scores,v)
+            qk_similarities = torch.einsum("bsnk,btnk->bsnt", q, k)
+            qk_similarities = qk_similarities / (self.head_dim ** 0.5)
+            attn_scores = torch.softmax(qk_similarities, dim=-1)
+            o = torch.einsum("bsnt,btnk->bsnk", attn_scores, v)
+            o = o.reshape(batch_size, o.shape[1], -1)
             output = self.o_proj(o)
-            compressed_tokens += output
+            compressed_tokens = output + compressed_tokens
             compressed_tokens = self.mlp_norm(compressed_tokens)
-            output = GatedMLP(compressed_tokens)
+            output = self.mlp(compressed_tokens)
             compressed_tokens = output + compressed_tokens
         return compressed_tokens
-
 
 
 
